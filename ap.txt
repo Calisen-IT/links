@@ -1,26 +1,306 @@
 # Calisen - Autopilot device registration
 # Run from OOBE (Shift+F10):
 #   powershell -ep bypass -c "irm https://links.calisen.com/ap.txt | iex"
+#
+# Safe to re-run at any point. Each step checks what is already done and skips,
+# repairs, or resumes. If the device was uploaded but the run was interrupted
+# before group/profile assignment, a re-run just finishes those steps.
+#
+# Logs and a hardware-hash CSV backup are written to C:\ProgramData\Calisen\Autopilot
+# (and the CSV is copied to any USB stick that's plugged in).
 
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
-Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force | Out-Null
-Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+# ---------------------------------------------------------------- settings
+$GroupName          = 'Auto Pilot Enrollment Devices'
+$WorkDir            = 'C:\ProgramData\Calisen\Autopilot'
+$ProfileWaitMinutes = 30
+$RestartDelay       = 10
+$Modules = @(
+    'Microsoft.Graph.Authentication'
+    'Microsoft.Graph.Groups'
+    'Microsoft.Graph.Identity.DirectoryManagement'
+    'WindowsAutopilotIntune'
+)
+# Same scopes Get-WindowsAutopilotInfo requests, so the cached token is reused
+$GraphScopes = @(
+    'DeviceManagementServiceConfig.ReadWrite.All'
+    'DeviceManagementManagedDevices.ReadWrite.All'
+    'Device.ReadWrite.All'
+    'Group.ReadWrite.All'
+    'GroupMember.ReadWrite.All'
+)
 
-# Install all modules up front so nothing tries to update a module that's already loaded
-Write-Host "Installing modules (this can take a minute)..." -ForegroundColor Cyan
-Install-Module -Name Microsoft.Graph.Authentication, Microsoft.Graph.Groups, Microsoft.Graph.Identity.DirectoryManagement, WindowsAutopilotIntune -Force
+# ---------------------------------------------------------------- setup
+$ErrorActionPreference = 'Stop'
+$ProgressPreference    = 'SilentlyContinue'   # progress bars slow downloads a lot in PS 5.1
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+try { Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force } catch {}
 
-Install-Script -Name Get-WindowsAutopilotInfo -Force
-$env:Path += ";C:\Program Files\WindowsPowerShell\Scripts"
+New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
+$LogFile = Join-Path $WorkDir ('run-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
+try { Start-Transcript -Path $LogFile -Force | Out-Null } catch {}
+
+# ---------------------------------------------------------------- helpers
+function Write-Step([string]$Message) {
+    Write-Host "`n==> $Message" -ForegroundColor Cyan
+}
+
+# Retries a script block with exponential backoff (10s, 20s, 40s... capped at 2 min)
+function Invoke-WithRetry {
+    param(
+        [Parameter(Mandatory)][string]$StepName,
+        [Parameter(Mandatory)][scriptblock]$ScriptBlock,
+        [int]$MaxAttempts = 5,
+        [int]$BaseDelay   = 10
+    )
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        try { return & $ScriptBlock }
+        catch {
+            if ($attempt -ge $MaxAttempts) {
+                throw "$StepName failed after $MaxAttempts attempts: $($_.Exception.Message)"
+            }
+            $delay = [int][math]::Min(120, $BaseDelay * [math]::Pow(2, $attempt - 1))
+            Write-Warning "$StepName failed (attempt $attempt/$MaxAttempts): $($_.Exception.Message)"
+            Write-Warning "Retrying in $delay seconds..."
+            Start-Sleep -Seconds $delay
+        }
+    }
+}
+
+# Waits until the endpoints we need actually answer (Wi-Fi in OOBE is often slow to come up)
+function Wait-ForNetwork([int]$TimeoutSeconds = 300) {
+    $urls = 'https://www.powershellgallery.com', 'https://login.microsoftonline.com', 'https://graph.microsoft.com'
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ($true) {
+        $unreachable = @($urls | Where-Object {
+            try   { Invoke-WebRequest -Uri $_ -Method Head -UseBasicParsing -TimeoutSec 15 | Out-Null; $false }
+            catch { -not $_.Exception.Response }   # an HTTP error response still means "reachable"
+        })
+        if ($unreachable.Count -eq 0) { return }
+        if ((Get-Date) -gt $deadline) { throw "No connectivity to: $($unreachable -join ', ')" }
+        Write-Warning "Waiting for network ($($unreachable -join ', '))..."
+        Start-Sleep -Seconds 10
+    }
+}
+
+# A wrong clock in OOBE breaks TLS and Entra sign-in with confusing errors
+function Sync-Clock {
+    try {
+        Set-Service -Name w32time -StartupType Manual -ErrorAction SilentlyContinue
+        Start-Service -Name w32time -ErrorAction Stop
+        w32tm /resync /force | Out-Null
+    }
+    catch { Write-Warning "Clock sync failed, continuing anyway: $($_.Exception.Message)" }
+}
+
+function Initialize-PowerShellGet {
+    $nuget = Get-PackageProvider -ListAvailable -Name NuGet -ErrorAction SilentlyContinue |
+             Where-Object { $_.Version -ge [version]'2.8.5.201' }
+    if (-not $nuget) {
+        Invoke-WithRetry 'Install NuGet provider' {
+            Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Scope AllUsers -Force | Out-Null
+        }
+    }
+    if (-not (Get-PSRepository -Name PSGallery -ErrorAction SilentlyContinue)) {
+        Register-PSRepository -Default
+    }
+    if ((Get-PSRepository -Name PSGallery).InstallationPolicy -ne 'Trusted') {
+        Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+    }
+}
+
+# Detects modules left half-installed by an interrupted run and removes them
+function Test-ModuleHealthy([string]$ModuleName) {
+    $mod = Get-Module -ListAvailable -Name $ModuleName | Sort-Object Version -Descending | Select-Object -First 1
+    if (-not $mod) { return $false }
+    try {
+        Test-ModuleManifest -Path $mod.Path -ErrorAction Stop | Out-Null
+        return $true
+    }
+    catch {
+        Write-Warning "$ModuleName looks broken (probably an interrupted install). Removing $($mod.ModuleBase)"
+        Remove-Item -Path $mod.ModuleBase -Recurse -Force -ErrorAction SilentlyContinue
+        return $false
+    }
+}
+
+function Install-RequiredModules {
+    $missing = @($Modules | Where-Object { -not (Test-ModuleHealthy $_) })
+    if ($missing.Count -eq 0) {
+        Write-Host 'All modules already installed.'
+        return
+    }
+    Write-Host "Installing: $($missing -join ', ') (this can take a minute)..."
+    # Installed together so the Graph modules end up on matching versions
+    Invoke-WithRetry 'Install modules' {
+        Install-Module -Name $missing -Scope AllUsers -Force -AllowClobber
+    }
+}
+
+# Returns the path to a complete, parseable copy of Get-WindowsAutopilotInfo.ps1
+function Get-AutopilotInfoScript {
+    $installed = Get-InstalledScript -Name Get-WindowsAutopilotInfo -ErrorAction SilentlyContinue
+    if ($installed) {
+        $path = Join-Path $installed.InstalledLocation 'Get-WindowsAutopilotInfo.ps1'
+        if (Test-Path $path) {
+            $parseErrors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$parseErrors)
+            if (-not $parseErrors) { return $path }
+        }
+        Write-Warning 'Get-WindowsAutopilotInfo looks incomplete. Reinstalling.'
+    }
+    Invoke-WithRetry 'Install Get-WindowsAutopilotInfo' {
+        Install-Script -Name Get-WindowsAutopilotInfo -Scope AllUsers -Force
+    }
+    $installed = Get-InstalledScript -Name Get-WindowsAutopilotInfo
+    return (Join-Path $installed.InstalledLocation 'Get-WindowsAutopilotInfo.ps1')
+}
+
+# Saves the hardware hash locally (and to USB) so it can be uploaded manually if all else fails
+function Save-HashBackup([string]$ScriptPath, [string]$CsvPath) {
+    if (-not (Test-Path $CsvPath)) {
+        & $ScriptPath -OutputFile $CsvPath | Out-Null
+    }
+    Write-Host "Hash saved to $CsvPath"
+    Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=2' -ErrorAction SilentlyContinue | ForEach-Object {
+        try {
+            Copy-Item -Path $CsvPath -Destination "$($_.DeviceID)\" -Force
+            Write-Host "Hash copied to USB $($_.DeviceID)"
+        } catch {}
+    }
+}
+
+function Connect-Graph {
+    if (Get-MgContext -ErrorAction SilentlyContinue) { return }
+    Invoke-WithRetry 'Connect to Microsoft Graph' -MaxAttempts 3 {
+        Connect-MgGraph -Scopes $GraphScopes -NoWelcome
+    }
+}
+
+function Get-AutopilotRecord([string]$SerialNumber) {
+    $results = Invoke-WithRetry 'Query Autopilot devices' { @(Get-AutopilotDevice -serial $SerialNumber) }
+    $results | Where-Object { $_.serialNumber -eq $SerialNumber } | Select-Object -First 1
+}
+
+# Idempotent: adds to group (ignores "already a member") and waits for the profile
+function Complete-Registration($Record) {
+    $group = Invoke-WithRetry 'Find group' { Get-MgGroup -Filter "displayName eq '$GroupName'" | Select-Object -First 1 }
+    if (-not $group) { throw "Group '$GroupName' not found in Entra ID." }
+
+    # The Entra device object can take a few minutes to appear after import
+    Write-Host 'Waiting for the Entra ID device object...'
+    $entraDevice = $null
+    $deadline = (Get-Date).AddMinutes(15)
+    while (-not $entraDevice) {
+        try {
+            $current = Get-AutopilotDevice -id $Record.id
+            $aadId = $current.azureActiveDirectoryDeviceId
+            if ($aadId -and $aadId -ne '00000000-0000-0000-0000-000000000000') {
+                $entraDevice = Get-MgDevice -Filter "deviceId eq '$aadId'" | Select-Object -First 1
+            }
+        } catch { Write-Warning "Lookup failed, will retry: $($_.Exception.Message)" }
+        if ($entraDevice) { break }
+        if ((Get-Date) -gt $deadline) { throw 'Entra ID device object did not appear within 15 minutes.' }
+        Start-Sleep -Seconds 20
+    }
+
+    try {
+        New-MgGroupMember -GroupId $group.Id -DirectoryObjectId $entraDevice.Id
+        Write-Host "Added to '$GroupName'."
+    }
+    catch {
+        if ($_.Exception.Message -match 'already exist') { Write-Host "Already in '$GroupName'." }
+        else { throw }
+    }
+
+    Write-Host 'Waiting for Autopilot profile assignment...'
+    $deadline = (Get-Date).AddMinutes($ProfileWaitMinutes)
+    while ($true) {
+        $status = $null
+        try { $status = (Get-AutopilotDevice -id $Record.id).deploymentProfileAssignmentStatus }
+        catch { Write-Warning "Status check failed, will retry: $($_.Exception.Message)" }
+        if ($status -like 'assigned*') {
+            Write-Host "Profile status: $status" -ForegroundColor Green
+            return
+        }
+        if ((Get-Date) -gt $deadline) {
+            throw "Profile still '$status' after $ProfileWaitMinutes minutes. Re-run to keep waiting."
+        }
+        Write-Host "  Profile status: $status ... checking again in 30s"
+        Start-Sleep -Seconds 30
+    }
+}
+
+# ---------------------------------------------------------------- main
+$success = $false
+$serial  = ((Get-CimInstance Win32_BIOS).SerialNumber).Trim()
+$csvPath = Join-Path $WorkDir (($serial -replace '[\\/:*?"<>|\s]', '_') + '.csv')
 
 try {
-    Get-WindowsAutopilotInfo -Online -AddToGroup "Auto Pilot Enrollment Devices" -Assign
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator)
+    if (-not $isAdmin) { throw 'This must be run from an elevated prompt (Shift+F10 in OOBE is fine).' }
+
+    Write-Host "Serial number: $serial"
+
+    Write-Step 'Checking network'
+    Wait-ForNetwork
+
+    Write-Step 'Syncing clock'
+    Sync-Clock
+
+    Write-Step 'Preparing PowerShellGet'
+    Initialize-PowerShellGet
+
+    Write-Step 'Checking modules'
+    Install-RequiredModules
+
+    Write-Step 'Checking Get-WindowsAutopilotInfo'
+    $apScript = Get-AutopilotInfoScript
+
+    Write-Step 'Backing up hardware hash'
+    Save-HashBackup -ScriptPath $apScript -CsvPath $csvPath
+
+    Write-Step 'Signing in to Microsoft Graph'
+    Connect-Graph
+
+    Write-Step 'Checking whether this device is already registered'
+    $record = Get-AutopilotRecord $serial
+
+    if (-not $record) {
+        Write-Step 'Uploading device to Autopilot'
+        try {
+            & $apScript -Online -AddToGroup $GroupName -Assign
+        }
+        catch {
+            # Fall through: the verification below works out how far it got
+            Write-Warning "Get-WindowsAutopilotInfo reported an error: $($_.Exception.Message)"
+        }
+        Connect-Graph
+        $record = Get-AutopilotRecord $serial
+        if (-not $record) { throw 'Device was not imported into Autopilot.' }
+    }
+    else {
+        Write-Host 'Device already registered. Resuming from group/profile steps.' -ForegroundColor Yellow
+    }
+
+    Write-Step 'Verifying group membership and profile'
+    Complete-Registration $record
+
+    $success = $true
+}
+catch {
+    Write-Host "`nFAILED: $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host 'Nothing is lost. Re-run the same command and it will pick up where it left off.' -ForegroundColor Yellow
+    Write-Host "Log:         $LogFile"
+    if (Test-Path $csvPath) { Write-Host "Hash backup: $csvPath (can be imported manually in Intune)" }
 }
 finally {
-    Disconnect-MgGraph -ErrorAction SilentlyContinue
+    try { Disconnect-MgGraph -ErrorAction SilentlyContinue | Out-Null } catch {}
+    try { Stop-Transcript | Out-Null } catch {}
 }
 
-Write-Host "Done. Restarting in 10 seconds..." -ForegroundColor Green
-Start-Sleep 10
-Restart-Computer -Force
+if ($success) {
+    Write-Host "`nDone. Restarting in $RestartDelay seconds (Ctrl+C to cancel)..." -ForegroundColor Green
+    Start-Sleep -Seconds $RestartDelay
+    Restart-Computer -Force
+}
