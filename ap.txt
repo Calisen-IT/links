@@ -216,12 +216,21 @@ function Complete-Registration($Record) {
     $deadline = (Get-Date).AddMinutes($ProfileWaitMinutes)
     while ($true) {
         $status = $null
-        try { $status = (Get-AutopilotDevice -id $Record.id).deploymentProfileAssignmentStatus }
-        catch { Write-Warning "Status check failed, will retry: $($_.Exception.Message)" }
-        if ($status -like 'assigned*') {
-            Write-Host "Profile status: $status" -ForegroundColor Green
-            return
+        try {
+            # Without -expand the API often reports 'unknown' even when a profile is assigned,
+            # so also check whether an actual profile is attached to the device
+            $current = Get-AutopilotDevice -id $Record.id -expand
+            $status  = $current.deploymentProfileAssignmentStatus
+            $profileName = $null
+            foreach ($p in @($current.deploymentProfile, $current.intendedDeploymentProfile)) {
+                if ($p -and $p.id) { $profileName = $p.displayName; break }
+            }
+            if ($status -like 'assigned*' -or $profileName) {
+                Write-Host "Profile assigned: $profileName (status: $status)" -ForegroundColor Green
+                return
+            }
         }
+        catch { Write-Warning "Status check failed, will retry: $($_.Exception.Message)" }
         if ((Get-Date) -gt $deadline) {
             throw "Profile still '$status' after $ProfileWaitMinutes minutes. Re-run to keep waiting."
         }
